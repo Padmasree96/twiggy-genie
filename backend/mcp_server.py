@@ -7,6 +7,7 @@ from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field, ValidationError
 
 from backend.auth import verify_access_token
@@ -258,4 +259,19 @@ def create_mcp_app():
     return mcp_server.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=[
+                "twiggy-genie-api-e28g.onrender.com",
+                "twiggy-genie-api-e28g.onrender.com:*",
+                "127.0.0.1",
+                "127.0.0.1:*",
+                "localhost",
+                "localhost:*",
+            ],
+            allowed_origins=[
+                "https://twiggy-genie-app-kappa.vercel.app",
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+            ],
+        ),
     )
