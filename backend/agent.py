@@ -739,6 +739,26 @@ def _get_effective_budget(message: str, user: User) -> Optional[int]:
     return None
 
 
+def _is_dietary_discovery_turn(message: str) -> bool:
+    """True only for read-only restaurant/dish discovery requests (never cart/order mutations)."""
+    low = (message or "").lower()
+    if _user_requested_cart_info(message):
+        return False
+    if re.search(
+        r"\b(add|remove|delete|drop|qty|quantity|preview|place|confirm|approve|reject|track|status|cancel|my\s+order|the\s+order|this\s+order|that\s+order|menu\s+for)\b",
+        low,
+    ):
+        return False
+    if re.search(r"\b[RD]\d{3,4}\b", message or ""):
+        return False
+    return bool(
+        re.search(
+            r"\b(find|search|restaurants?|places?|suggest|recommend|dishes?|meals?|vegetarian|veg|veggie|jain|hungry|options)\b",
+            low,
+        )
+    )
+
+
 def _detect_requested_diet_filters(message: str, user: User) -> Optional[dict]:
     """Detect whether the user asked for dietary food so we check matching menus via MCP."""
     low = (message or "").lower()
@@ -1094,7 +1114,27 @@ def _format_verified_dish_reply(
     if allergens:
         header += f", excluding {', '.join(allergens)}"
     lines = [f"{header}:"]
-    for idx, d in enumerate(verified_dishes[:5], start=1):
+    # Diversify recommendations across distinct restaurants first, then fill up to 5.
+    selected: List[dict] = []
+    seen_restaurants: set[str] = set()
+    seen_dishes: set[str] = set()
+    for d in verified_dishes:
+        if len(selected) >= 5:
+            break
+        rid = str(d.get("restaurant_id") or "")
+        did = str(d.get("dish_id") or "")
+        if rid and rid not in seen_restaurants and did not in seen_dishes:
+            selected.append(d)
+            seen_restaurants.add(rid)
+            seen_dishes.add(did)
+    for d in verified_dishes:
+        if len(selected) >= 5:
+            break
+        did = str(d.get("dish_id") or "")
+        if did not in seen_dishes:
+            selected.append(d)
+            seen_dishes.add(did)
+    for idx, d in enumerate(selected, start=1):
         alg = ", ".join(d["allergens"]) if d["allergens"] else "none"
         lines.append(
             f"{idx}. {d['restaurant_name']} ({d['restaurant_id']}, {d['city']}, rating {d['rating']}) — "
@@ -1303,7 +1343,65 @@ async def run_agent_turn(
                             )
 
                     final_reply = ""
-                    for _round in range(config["max_tool_rounds"]):
+
+                    # Deterministic path for dietary discovery: do not make a free LLM
+                    # spend its completion budget deciding whether to call MCP tools.
+                    # This path is read-only (search_restaurants/get_menu) and cannot
+                    # mutate the user's cart or place an order.
+                    if requested_diet_filters is not None and _is_dietary_discovery_turn(message):
+                        search_args = {"city": active_city} if active_city else {}
+                        search_result = await mcp_session.call_tool("search_restaurants", search_args)
+                        search_error, search_payload = extract_mcp_tool_result(search_result)
+                        tool_trace.append({
+                            "name": "search_restaurants",
+                            "input": search_args,
+                            "is_error": search_error,
+                            "summary": _summarize_tool_result("search_restaurants", search_error, search_payload),
+                        })
+                        if not search_error and isinstance(search_payload, dict):
+                            candidates = list(search_payload.get("restaurants") or [])
+                            if explicit_city:
+                                candidates = [
+                                    r for r in candidates
+                                    if str(r.get("city") or "").lower() == explicit_city.lower()
+                                ]
+                            searched_restaurants = candidates
+                            for restaurant in candidates:
+                                rid = str(restaurant.get("id") or "")
+                                if rid:
+                                    known_restaurant_ids.add(rid)
+                                    if restaurant.get("city"):
+                                        restaurant_city_map[rid] = str(restaurant["city"])
+                            candidates = [r for r in candidates if r.get("id") and r.get("is_open", True)]
+                            candidates.sort(
+                                key=lambda r: (int(r.get("price_band", 2)), -float(r.get("rating", 0) or 0))
+                            )
+                            for restaurant in candidates[:6]:
+                                rid = str(restaurant["id"])
+                                menu_args = {"restaurant_id": rid, **requested_diet_filters}
+                                menu_result = await mcp_session.call_tool("get_menu", menu_args)
+                                menu_error, menu_payload = extract_mcp_tool_result(menu_result)
+                                checked_menu_ids.add(rid)
+                                if not menu_error:
+                                    _record_verified_menu(menu_payload)
+                                menu_summary = _summarize_tool_result("get_menu", menu_error, menu_payload)
+                                tool_trace.append({
+                                    "name": "get_menu",
+                                    "input": menu_args,
+                                    "is_error": menu_error,
+                                    "summary": menu_summary,
+                                })
+                            final_reply = _format_verified_dish_reply(
+                                active_city or "your selected city",
+                                verified_dishes,
+                                effective_budget,
+                                effective_allergens,
+                            )
+                            assistant_msg = {"role": "assistant", "content": final_reply}
+                            messages.append(assistant_msg)
+                            new_messages.append(assistant_msg)
+
+                    for _round in range(0 if final_reply else config["max_tool_rounds"]):
                         openrouter_payload = {
                             "model": config["model"],
                             "messages": [
