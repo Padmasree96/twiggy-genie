@@ -422,6 +422,10 @@ def build_system_prompt(
         "- Always call preview_order before ordering; NEVER call place_order directly or auto-approve. "
         "Orders strictly above ₹2,000 require explicit extra confirmation.\n"
         "- No MCP remove/update-cart tool exists; tell the user to use the Cart tab for edits.\n"
+        "- RESPONSE FORMAT: Use plain, clean Markdown that renders correctly in chat. Never output Markdown tables, HTML tags, <br> tags, or escaped Markdown such as \\*\\* or \\<br>.\n"
+        "- For restaurant discovery, use a short heading followed by separate restaurant sections. For each restaurant, show its name, restaurant ID, rating, then 2-3 dishes as simple bullets with dish name, dish ID, and price.\n"
+        "- Keep one blank line between restaurants. Use short sentences and clear labels. Do not repeat the user's query or add unnecessary profile commentary.\n"
+        "- Always finish with one simple context-appropriate next step: after discovery ask which dish to add; after adding to cart ask if they would like to add another dish or proceed to checkout.\n"
     )
 
 
@@ -739,26 +743,6 @@ def _get_effective_budget(message: str, user: User) -> Optional[int]:
     return None
 
 
-def _is_dietary_discovery_turn(message: str) -> bool:
-    """True only for read-only restaurant/dish discovery requests (never cart/order mutations)."""
-    low = (message or "").lower()
-    if _user_requested_cart_info(message):
-        return False
-    if re.search(
-        r"\b(add|remove|delete|drop|qty|quantity|preview|place|confirm|approve|reject|track|status|cancel|my\s+order|the\s+order|this\s+order|that\s+order|menu\s+for)\b",
-        low,
-    ):
-        return False
-    if re.search(r"\b[RD]\d{3,4}\b", message or ""):
-        return False
-    return bool(
-        re.search(
-            r"\b(find|search|restaurants?|places?|suggest|recommend|dishes?|meals?|vegetarian|veg|veggie|jain|hungry|options)\b",
-            low,
-        )
-    )
-
-
 def _detect_requested_diet_filters(message: str, user: User) -> Optional[dict]:
     """Detect whether the user asked for dietary food so we check matching menus via MCP."""
     low = (message or "").lower()
@@ -785,6 +769,26 @@ def _detect_requested_diet_filters(message: str, user: User) -> Optional[dict]:
     if budget is not None:
         filters["max_price"] = budget
     return filters
+
+
+def _is_dietary_discovery_turn(message: str) -> bool:
+    """Only shortcut read-only restaurant/dish discovery, never follow-up actions."""
+    low = (message or "").strip().lower()
+    if not low:
+        return False
+    # Explicit action intents must always reach the normal tool-calling flow.
+    action_terms = (
+        "add ", "remove ", "delete ", "update ", "change ", "increase ", "decrease ",
+        "cart", "checkout", "check out", "order", "track", "cancel", "confirm", "pay",
+        "preview", "show my", "view my", "quantity", "first dish", "that dish", "this dish",
+    )
+    if any(term in low for term in action_terms):
+        return False
+    discovery_terms = (
+        "find ", "search ", "show ", "list ", "recommend ", "suggest ",
+        "restaurants", "restaurant", "dishes", "menu", "food options",
+    )
+    return any(term in low for term in discovery_terms)
 
 
 def _normalize_openrouter_tool_calls(tool_calls: Any) -> List[dict]:
@@ -1100,48 +1104,64 @@ def _format_verified_dish_reply(
     budget: Optional[int],
     allergens: List[str],
 ) -> str:
-    """Build a strictly MCP-grounded dish recommendation reply (zero invented data)."""
+    """Build a readable, strictly MCP-grounded dish recommendation reply."""
     if not verified_dishes:
-        budget_note = f" within ₹{budget}" if budget is not None else ""
-        alg_note = f" avoiding {', '.join(allergens)}" if allergens else ""
+        budget_note = f" under ₹{budget}" if budget is not None else ""
+        allergen_note = f" while avoiding {', '.join(allergens)}" if allergens else ""
         return (
-            f"I checked the matching restaurants in {city}, and no suitable dishes matched "
-            f"your dietary profile{alg_note}{budget_note}."
+            f"I couldn't find matching dishes in {city}{budget_note}{allergen_note}. "
+            "Try changing the budget or search area."
         )
-    header = f"Here are verified matching dishes in {city}"
+
+    heading = f"Vegetarian-friendly options in {city}" if any(
+        str(d.get("veg_type", "")).lower() == "veg" for d in verified_dishes
+    ) else f"Matching food options in {city}"
     if budget is not None:
-        header += f" (within ₹{budget})"
+        heading += f" (under ₹{budget})"
     if allergens:
-        header += f", excluding {', '.join(allergens)}"
-    lines = [f"{header}:"]
-    # Diversify recommendations across distinct restaurants first, then fill up to 5.
+        heading += f" — avoiding {', '.join(allergens)}"
+
+    # Prefer one dish per restaurant before filling remaining recommendation slots.
     selected: List[dict] = []
     seen_restaurants: set[str] = set()
-    seen_dishes: set[str] = set()
-    for d in verified_dishes:
-        if len(selected) >= 5:
-            break
-        rid = str(d.get("restaurant_id") or "")
-        did = str(d.get("dish_id") or "")
-        if rid and rid not in seen_restaurants and did not in seen_dishes:
-            selected.append(d)
+    for dish in verified_dishes:
+        rid = str(dish.get("restaurant_id") or "")
+        if rid and rid not in seen_restaurants:
+            selected.append(dish)
             seen_restaurants.add(rid)
-            seen_dishes.add(did)
-    for d in verified_dishes:
-        if len(selected) >= 5:
+        if len(selected) == 5:
             break
-        did = str(d.get("dish_id") or "")
-        if did not in seen_dishes:
-            selected.append(d)
-            seen_dishes.add(did)
-    for idx, d in enumerate(selected, start=1):
-        alg = ", ".join(d["allergens"]) if d["allergens"] else "none"
+    if len(selected) < 5:
+        selected_ids = {str(d.get("dish_id") or "") for d in selected}
+        for dish in verified_dishes:
+            did = str(dish.get("dish_id") or "")
+            if did not in selected_ids:
+                selected.append(dish)
+                selected_ids.add(did)
+            if len(selected) == 5:
+                break
+    lines = [heading, ""]
+    current_restaurant = None
+    for dish in selected:
+        restaurant_key = str(dish.get("restaurant_id") or "")
+        if restaurant_key != current_restaurant:
+            if current_restaurant is not None:
+                lines.append("")
+            rating = dish.get("rating")
+            rating_text = f" | Rating: {rating}" if rating is not None else ""
+            lines.append(
+                f"**{dish.get('restaurant_name', 'Restaurant')}** "
+                f"(ID: {restaurant_key}{rating_text})"
+            )
+            current_restaurant = restaurant_key
+        prep = dish.get("prep_minutes")
+        prep_text = f" | Prep: {prep} min" if prep is not None else ""
         lines.append(
-            f"{idx}. {d['restaurant_name']} ({d['restaurant_id']}, {d['city']}, rating {d['rating']}) — "
-            f"{d['dish_name']} ({d['dish_id']}): ₹{d['price']}, {d['prep_minutes']} min prep, "
-            f"veg_type={d['veg_type']}, allergens: {alg}"
+            f"- {dish.get('dish_name', 'Dish')} "
+            f"(ID: {dish.get('dish_id', 'N/A')}) — ₹{dish.get('price', 0)}{prep_text}"
         )
-    lines.append("Tell me which dish ID you would like to add to your cart.")
+
+    lines.extend(["", "Which dish would you like to add to your cart?"])
     return "\n".join(lines)
 
 
@@ -1397,6 +1417,8 @@ async def run_agent_turn(
                                 effective_budget,
                                 effective_allergens,
                             )
+                            # Preserve the discovery result so references like "the first dish"
+                            # resolve correctly in the next conversation turn.
                             assistant_msg = {"role": "assistant", "content": final_reply}
                             messages.append(assistant_msg)
                             new_messages.append(assistant_msg)
