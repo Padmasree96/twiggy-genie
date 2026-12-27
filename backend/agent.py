@@ -41,7 +41,9 @@ DEFAULT_MAX_TOOL_ROUNDS = 4
 DEFAULT_REQUEST_TIMEOUT = 240.0
 DEFAULT_OLLAMA_KEEP_ALIVE = "60m"
 DEFAULT_NUM_CTX = 2048
-DEFAULT_NUM_PREDICT = 180
+DEFAULT_NUM_PREDICT = 1024
+MIN_OPENROUTER_MAX_TOKENS = 256
+MAX_OPENROUTER_MAX_TOKENS = 4096
 MAX_RESTAURANTS_FOR_LLM = 4
 MAX_MENU_ITEMS_FOR_LLM = 6
 MAX_HISTORY_TURNS = 4
@@ -145,48 +147,81 @@ class AgentConfigError(AgentError):
 
 
 def get_agent_config() -> dict:
-    ollama_base_url = (os.getenv("OLLAMA_BASE_URL") or DEFAULT_OLLAMA_BASE_URL).strip().rstrip("/")
-    model = (os.getenv("OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL).strip()
+    api_key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+    model = (os.getenv("OPENROUTER_MODEL") or "openrouter/free").strip()
+    base_url = (
+        os.getenv("OPENROUTER_BASE_URL")
+        or "https://openrouter.ai/api/v1"
+    ).strip().rstrip("/")
     mcp_url = (os.getenv("TWIGGY_MCP_URL") or DEFAULT_MCP_URL).strip()
+
+    if not api_key:
+        raise AgentConfigError("OPENROUTER_API_KEY is not configured.")
+
+    if model != "openrouter/free":
+        raise AgentConfigError(
+            "Only the free OpenRouter model router is allowed."
+        )
+
     try:
-        max_tool_rounds = int(os.getenv("AGENT_MAX_TOOL_ROUNDS", str(DEFAULT_MAX_TOOL_ROUNDS)))
+        max_tool_rounds = int(
+            os.getenv("AGENT_MAX_TOOL_ROUNDS", str(DEFAULT_MAX_TOOL_ROUNDS))
+        )
     except ValueError:
         max_tool_rounds = DEFAULT_MAX_TOOL_ROUNDS
+
     try:
-        request_timeout = float(os.getenv("AGENT_REQUEST_TIMEOUT", str(DEFAULT_REQUEST_TIMEOUT)))
+        request_timeout = float(
+            os.getenv("AGENT_REQUEST_TIMEOUT", str(DEFAULT_REQUEST_TIMEOUT))
+        )
     except ValueError:
         request_timeout = DEFAULT_REQUEST_TIMEOUT
-    keep_alive = (os.getenv("OLLAMA_KEEP_ALIVE") or DEFAULT_OLLAMA_KEEP_ALIVE).strip()
-    try:
-        num_ctx = int(os.getenv("OLLAMA_NUM_CTX", str(DEFAULT_NUM_CTX)))
-    except ValueError:
-        num_ctx = DEFAULT_NUM_CTX
-    try:
-        num_predict = int(os.getenv("OLLAMA_NUM_PREDICT", str(DEFAULT_NUM_PREDICT)))
-    except ValueError:
-        num_predict = DEFAULT_NUM_PREDICT
+
+    raw_max_tokens = os.getenv("OPENROUTER_MAX_TOKENS")
+    if raw_max_tokens is None or not raw_max_tokens.strip():
+        max_tokens = DEFAULT_NUM_PREDICT
+    else:
+        try:
+            max_tokens = int(raw_max_tokens.strip())
+        except ValueError:
+            max_tokens = DEFAULT_NUM_PREDICT
+    max_tokens = max(MIN_OPENROUTER_MAX_TOKENS, min(max_tokens, MAX_OPENROUTER_MAX_TOKENS))
+
     return {
-        "provider": "ollama",
-        "ollama_base_url": ollama_base_url or DEFAULT_OLLAMA_BASE_URL,
-        "model": model or DEFAULT_OLLAMA_MODEL,
+        "provider": "openrouter",
+        "api_key": api_key,
+        "base_url": base_url,
+        "model": model,
         "mcp_url": mcp_url or DEFAULT_MCP_URL,
         "max_tool_rounds": max(1, min(max_tool_rounds, 15)),
         "request_timeout": max(5.0, min(request_timeout, 300.0)),
-        "keep_alive": keep_alive or DEFAULT_OLLAMA_KEEP_ALIVE,
-        "num_ctx": max(1024, min(num_ctx, 8192)),
-        "num_predict": max(64, min(num_predict, 1024)),
+        "num_predict": max_tokens,
     }
 
 
-async def ollama_chat_request(
+
+async def openrouter_chat_request(
     base_url: str,
+    api_key: str,
     payload: dict,
     timeout: float = DEFAULT_REQUEST_TIMEOUT,
 ) -> dict:
-    """Call Ollama's local /api/chat endpoint (isolated for clean mocking in tests)."""
-    url = f"{base_url.rstrip('/')}/api/chat"
+    """Call OpenRouter's OpenAI-compatible Chat Completions API."""
+    url = f"{base_url.rstrip('/')}/chat/completions"
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://twiggy-genie-app-kappa.vercel.app",
+        "X-Title": "Twiggy Genie",
+    }
+
     async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(url, json=payload)
+        response = await client.post(
+            url,
+            headers=headers,
+            json=payload,
+        )
         response.raise_for_status()
         return response.json()
 
@@ -732,21 +767,35 @@ def _detect_requested_diet_filters(message: str, user: User) -> Optional[dict]:
     return filters
 
 
-def _normalize_ollama_tool_calls(tool_calls: Any) -> List[dict]:
+def _normalize_openrouter_tool_calls(tool_calls: Any) -> List[dict]:
     normalized: List[dict] = []
+
     if not isinstance(tool_calls, list):
         return normalized
+
     for tc in tool_calls:
         if not isinstance(tc, dict):
             continue
+
         fn = tc.get("function") or {}
         name = str(fn.get("name") or "").strip()
+
         if not name:
             continue
-        args = _normalize_tool_call_arguments(fn.get("arguments"))
-        normalized.append({"function": {"name": name, "arguments": args}})
-    return normalized
 
+        args = _normalize_tool_call_arguments(fn.get("arguments"))
+        call_id = str(tc.get("id") or f"call_{uuid.uuid4().hex}")
+
+        normalized.append({
+            "id": call_id,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": args
+            }
+        })
+
+    return normalized
 
 def _format_iso(dt: Optional[datetime]) -> str:
     if dt is None:
@@ -901,11 +950,7 @@ def _redact_preview_for_llm(preview_payload: dict, approval_id: int) -> dict:
 
 
 def _load_ollama_messages(db: Session, conversation_id: str) -> List[dict]:
-    """Load persisted user/assistant turns for Ollama /api/chat.
-
-    Omits bulky historical raw tool JSON payloads so local models stay fast across
-    multi-turn conversations while preserving conversational context.
-    """
+    """Restore OpenAI-compatible conversation history, including tool-call pairs."""
     rows = (
         db.query(AgentMessage)
         .filter(AgentMessage.conversation_id == conversation_id)
@@ -914,32 +959,53 @@ def _load_ollama_messages(db: Session, conversation_id: str) -> List[dict]:
     )
     messages: List[dict] = []
     for row in rows:
-        if row.role == "tool":
-            continue
         try:
             content = json.loads(row.content_json)
         except (TypeError, json.JSONDecodeError):
             content = row.content_json
 
-        if isinstance(content, dict):
-            text = str(content.get("content") or "").strip()
+        if row.role == "assistant" and isinstance(content, dict):
+            msg = {"role": "assistant", "content": str(content.get("content") or "")}
+            calls = content.get("tool_calls")
+            if isinstance(calls, list) and calls:
+                msg["tool_calls"] = calls
+            if msg["content"] or msg.get("tool_calls"):
+                messages.append(msg)
+            continue
+
+        if row.role == "tool" and isinstance(content, dict):
+            # OpenAI requires each tool result to match the preceding assistant call ID.
+            tool_call_id = content.get("tool_call_id")
+            if tool_call_id:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": str(tool_call_id),
+                    "name": str(content.get("name") or ""),
+                    "content": str(content.get("content") or ""),
+                })
+            # Ignore legacy/orphan tool rows that have no matching call ID.
+            continue
+
+        if row.role in {"user", "assistant"}:
+            if isinstance(content, dict):
+                text = str(content.get("content") or "").strip()
+            elif isinstance(content, str):
+                text = content.strip()
+            elif isinstance(content, list):
+                text = "\n".join(
+                    part.get("text", "") for part in content
+                    if isinstance(part, dict) and part.get("type") == "text" and part.get("text")
+                ).strip()
+            else:
+                text = ""
             if text:
                 messages.append({"role": row.role, "content": text})
-        elif isinstance(content, str):
-            text = content.strip()
-            if text:
-                messages.append({"role": row.role, "content": text})
-        elif isinstance(content, list):
-            parts = [
-                b.get("text", "")
-                for b in content
-                if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
-            ]
-            text = "\n".join(parts).strip()
-            if text:
-                messages.append({"role": row.role, "content": text})
-    max_msgs = MAX_HISTORY_TURNS * 2
-    return messages[-max_msgs:]
+
+    # Keep the latest four user turns while retaining each complete tool-call/result sequence.
+    user_positions = [i for i, msg in enumerate(messages) if msg.get("role") == "user"]
+    if len(user_positions) > MAX_HISTORY_TURNS:
+        messages = messages[user_positions[-MAX_HISTORY_TURNS]:]
+    return messages
 
 
 def _append_message(db: Session, conv: AgentConversation, role: str, content: Any) -> AgentMessage:
@@ -1238,45 +1304,78 @@ async def run_agent_turn(
 
                     final_reply = ""
                     for _round in range(config["max_tool_rounds"]):
-                        ollama_payload = {
+                        openrouter_payload = {
                             "model": config["model"],
-                            "messages": [{"role": "system", "content": system_prompt}, *messages],
+                            "messages": [
+                                {"role": "system", "content": system_prompt},
+                                *messages,
+                            ],
                             "tools": ollama_tools,
-                            "stream": False,
-                            "keep_alive": config["keep_alive"],
-                            "options": {
-                                "temperature": 0.1,
-                                "num_ctx": config["num_ctx"],
-                                "num_predict": config["num_predict"],
-                            },
+                            "tool_choice": "auto",
+                            "temperature": 0.1,
+                            "max_tokens": config["num_predict"],
                         }
+
                         try:
-                            data = await ollama_chat_request(
-                                config["ollama_base_url"],
-                                ollama_payload,
+                            data = await openrouter_chat_request(
+                                config["base_url"],
+                                config["api_key"],
+                                openrouter_payload,
                                 timeout=config["request_timeout"],
                             )
-                        except Exception as exc:
-                            raise _map_ollama_error(
-                                exc, config["ollama_base_url"], config["model"]
-                            ) from exc
+                        except httpx.HTTPStatusError as exc:
+                            status = exc.response.status_code
+                            if status == 401:
+                                detail = "OpenRouter rejected the API key. Check OPENROUTER_API_KEY in Render."
+                                mapped_status = 503
+                            elif status == 402:
+                                detail = "OpenRouter refused this request. Check that the selected route is free and available; no paid fallback is enabled."
+                                mapped_status = 503
+                            elif status == 429:
+                                detail = "OpenRouter rate limit or free-request quota reached. Try again later."
+                                mapped_status = 429
+                            else:
+                                detail = f"OpenRouter returned HTTP {status}."
+                                mapped_status = 502
+                            raise AgentError(detail, status_code=mapped_status) from exc
+                        except httpx.TimeoutException as exc:
+                            raise AgentError("OpenRouter request timed out. Please try again.", status_code=504) from exc
+                        except httpx.HTTPError as exc:
+                            raise AgentError("Could not connect to OpenRouter. Check the backend network and API configuration.", status_code=502) from exc
 
                         if usage_out is not None:
+                            usage = data.get("usage") or {}
                             usage_out["input_tokens"] = usage_out.get("input_tokens", 0) + int(
-                                data.get("prompt_eval_count") or 0
+                                usage.get("prompt_tokens") or 0
                             )
                             usage_out["output_tokens"] = usage_out.get("output_tokens", 0) + int(
-                                data.get("eval_count") or 0
+                                usage.get("completion_tokens") or 0
                             )
                             usage_out["api_calls"] = usage_out.get("api_calls", 0) + 1
 
-                        resp_message = data.get("message") or {}
+                        choices = data.get("choices") or []
+                        if not choices:
+                            raise AgentError("OpenRouter returned an empty response.", status_code=502)
+
+                        choice = choices[0] or {}
+                        finish_reason = str(choice.get("finish_reason") or "").strip().lower()
+                        if finish_reason == "length":
+                            raise AgentError(
+                                "The AI response was truncated before completing "
+                                f"(token limit of {config['num_predict']} reached). "
+                                "Please retry or increase OPENROUTER_MAX_TOKENS.",
+                                status_code=502,
+                            )
+
+                        resp_message = choice.get("message") or {}
                         resp_text = str(resp_message.get("content") or "").strip()
-                        tool_calls = _normalize_ollama_tool_calls(resp_message.get("tool_calls"))
+                        raw_tool_calls = resp_message.get("tool_calls") or []
+                        tool_calls = _normalize_openrouter_tool_calls(raw_tool_calls)
 
                         assistant_msg: dict = {"role": "assistant", "content": resp_text}
-                        if tool_calls:
-                            assistant_msg["tool_calls"] = tool_calls
+                        if raw_tool_calls:
+                            # Preserve OpenAI-compatible wire format (arguments remain JSON strings).
+                            assistant_msg["tool_calls"] = raw_tool_calls
                         messages.append(assistant_msg)
                         new_messages.append(assistant_msg)
 
@@ -1332,7 +1431,12 @@ async def run_agent_turn(
                                     tool_content = (
                                         m_for_llm if isinstance(m_for_llm, str) else json.dumps(m_for_llm)
                                     )
-                                    tool_msg = {"role": "tool", "name": "get_menu", "content": tool_content}
+                                    # This is an internally executed fallback, not a model-issued
+                                    # tool call; keep it as assistant context rather than an orphan tool message.
+                                    tool_msg = {
+                                        "role": "assistant",
+                                        "content": f"Verified menu lookup result: {tool_content}",
+                                    }
                                     messages.append(tool_msg)
                                     new_messages.append(tool_msg)
                                 if verified_dishes:
@@ -1393,7 +1497,7 @@ async def run_agent_turn(
                                         "summary": _summarize_tool_result(t_name, True, payload_for_llm),
                                     }
                                 )
-                                tool_msg = {"role": "tool", "name": t_name, "content": payload_for_llm}
+                                tool_msg = {"role": "tool", "tool_call_id": tc["id"], "name": t_name, "content": payload_for_llm}
                                 messages.append(tool_msg)
                                 new_messages.append(tool_msg)
                                 continue
@@ -1450,7 +1554,7 @@ async def run_agent_turn(
                                                     "summary": _summarize_tool_result(t_name, True, reason),
                                                 }
                                             )
-                                            tool_msg = {"role": "tool", "name": t_name, "content": reason}
+                                            tool_msg = {"role": "tool", "tool_call_id": tc["id"], "name": t_name, "content": reason}
                                             messages.append(tool_msg)
                                             new_messages.append(tool_msg)
                                             continue
@@ -1470,7 +1574,7 @@ async def run_agent_turn(
                                                     "summary": _summarize_tool_result(t_name, True, payload_for_llm),
                                                 }
                                             )
-                                            tool_msg = {"role": "tool", "name": t_name, "content": str(payload_for_llm)}
+                                            tool_msg = {"role": "tool", "tool_call_id": tc["id"], "name": t_name, "content": str(payload_for_llm)}
                                             messages.append(tool_msg)
                                             new_messages.append(tool_msg)
                                             continue
@@ -1493,6 +1597,7 @@ async def run_agent_turn(
                                         cached_payload = executed_call_cache[call_sig]
                                         tool_msg = {
                                             "role": "tool",
+                                            "tool_call_id": tc["id"],
                                             "name": t_name,
                                             "content": (
                                                 cached_payload
@@ -1554,6 +1659,7 @@ async def run_agent_turn(
                             )
                             tool_msg = {
                                 "role": "tool",
+                                "tool_call_id": tc["id"],
                                 "name": t_name,
                                 "content": tool_content,
                             }
@@ -1586,7 +1692,11 @@ async def run_agent_turn(
             {"content": msg.get("content", ""), "tool_calls": msg["tool_calls"]}
             if msg.get("tool_calls")
             else (
-                {"content": msg.get("content", ""), "name": msg["name"]}
+                {
+                    "content": msg.get("content", ""),
+                    "name": msg.get("name", ""),
+                    "tool_call_id": msg.get("tool_call_id", ""),
+                }
                 if msg["role"] == "tool" and msg.get("name")
                 else msg.get("content", "")
             )
@@ -1594,9 +1704,20 @@ async def run_agent_turn(
         _append_message(db, conv, msg["role"], stored_content)
 
     active_approval = get_active_pending_approval(db, conv.id, user.id)
+    if not final_reply.strip():
+        # Never report success when the model returned neither text nor a completed action.
+        successful_tools = [item for item in tool_trace if not item.get("is_error")]
+        if successful_tools:
+            final_reply = "The requested tool action completed, but I couldn't generate a summary. Please check the result above."
+        else:
+            raise AgentError(
+                "The AI returned an empty response without executing any tools. Please retry once.",
+                status_code=502,
+            )
+
     return {
         "conversation_id": conv.id,
-        "reply": final_reply or "I completed the requested actions.",
+        "reply": final_reply,
         "model": config["model"],
         "tool_calls": tool_trace,
         "pending_approval": serialize_pending_approval(active_approval),

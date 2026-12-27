@@ -1,3 +1,4 @@
+import os
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -6,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from backend.agent import (
     ALLOWED_MCP_TOOLS,
+    AgentConfigError,
     AgentError,
     get_agent_config,
     get_conversation_detail,
@@ -31,10 +33,22 @@ router = APIRouter(prefix="/api/agent", tags=["agent"])
 
 @router.get("/status", response_model=AgentStatusResponse)
 def agent_status():
-    cfg = get_agent_config()
+    try:
+        cfg = get_agent_config()
+    except AgentConfigError:
+        # Keep the status endpoint available so the frontend can show
+        # that the OpenRouter backend is not configured yet.
+        return AgentStatusResponse(
+            provider="openrouter",
+            configured=False,
+            model="openrouter/free",
+            mcp_url=os.getenv("TWIGGY_MCP_URL", "http://127.0.0.1:8000/mcp"),
+            allowed_tools=list(ALLOWED_MCP_TOOLS),
+        )
+
     return AgentStatusResponse(
-        provider="ollama",
-        configured=bool(cfg["ollama_base_url"] and cfg["model"]),
+        provider=cfg["provider"],
+        configured=True,
         model=cfg["model"],
         mcp_url=cfg["mcp_url"],
         allowed_tools=list(ALLOWED_MCP_TOOLS),
