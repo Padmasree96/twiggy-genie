@@ -94,7 +94,7 @@ export default function AuthScreen({ onAuthenticated }) {
               </div>
               <div className="auth-pillar">
                 <SparkIcon size={16} />
-                <span>Local Ollama + MCP</span>
+                <span>AI Agent + MCP</span>
               </div>
             </div>
           </div>

@@ -1,5 +1,24 @@
 import React, { useEffect, useState } from 'react';
 
+const INLINE_FORMAT_RE = /(\*\*[^*\n]+\*\*|`[^`\n]+`)/g;
+
+/**
+ * Safely render minimal inline Markdown (**bold** and `code`) as React elements
+ * without dangerouslySetInnerHTML so literal asterisks do not leak into chat.
+ */
+function renderInlineMarkdown(input) {
+  const parts = input.split(INLINE_FORMAT_RE);
+  return parts.map((part, idx) => {
+    if (part.length > 4 && part.startsWith('**') && part.endsWith('**')) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.length > 2 && part.startsWith('`') && part.endsWith('`')) {
+      return <code key={idx}>{part.slice(1, -1)}</code>;
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
 /**
  * Smooth client-side reveal for newly arrived assistant replies while keeping
  * the backend /api/agent/chat contract completely unchanged.
@@ -28,6 +47,7 @@ export default function StreamingText({ text, animate = false }) {
   }, [text, animate]);
 
   const isStreaming = animate && visibleCount < text.length;
+  const visibleText = text.slice(0, visibleCount);
 
   return (
     <div
@@ -35,7 +55,7 @@ export default function StreamingText({ text, animate = false }) {
       onClick={() => isStreaming && setVisibleCount(text.length)}
       title={isStreaming ? 'Click to show full message' : undefined}
     >
-      {text.slice(0, visibleCount)}
+      {renderInlineMarkdown(visibleText)}
       {isStreaming && <span className="stream-cursor" aria-hidden="true" />}
     </div>
   );

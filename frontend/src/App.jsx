@@ -402,12 +402,20 @@ export default function App() {
     return <AuthScreen onAuthenticated={handleAuthenticated} />;
   }
 
+  const rawProvider = (agentStatus?.provider || '').toLowerCase();
+  const providerLabel =
+    rawProvider === 'openrouter'
+      ? 'OpenRouter'
+      : rawProvider === 'ollama'
+        ? 'Ollama'
+        : agentStatus?.provider || 'AI';
+
   return (
     <div className="app-shell">
       <div className={`sidebar-wrap ${leftOpenMobile ? 'open' : ''}`}>
         <aside className="sidebar">
           <div className="sidebar-head">
-            <BrandWordmark size={34} variant="forest" subtitle={agentStatus?.model || 'Ollama'} />
+            <BrandWordmark size={34} variant="forest" subtitle={agentStatus?.model || providerLabel} />
             <button
               type="button"
               className="icon-btn panel-close-mobile"
@@ -495,7 +503,7 @@ export default function App() {
                 {agentStatus && (
                   <span className={`live-pill ${agentStatus.configured ? 'ok' : 'warn'}`}>
                     <span className="live-dot" />
-                    {agentStatus.configured ? 'Ollama ready' : 'Ollama unavailable'}
+                    {agentStatus.configured ? `${providerLabel} ready` : `${providerLabel} unavailable`}
                   </span>
                 )}
               </div>
@@ -534,8 +542,17 @@ export default function App() {
         {agentStatus && !agentStatus.configured && (
           <div className="banner banner-warning">
             <span>
-              Local Ollama is not configured. Set <code>OLLAMA_BASE_URL</code> and{' '}
-              <code>OLLAMA_MODEL</code> and ensure <code>ollama serve</code> is running.
+              {rawProvider === 'ollama' ? (
+                <>
+                  Local Ollama is not configured. Set <code>OLLAMA_BASE_URL</code> and{' '}
+                  <code>OLLAMA_MODEL</code> and ensure <code>ollama serve</code> is running.
+                </>
+              ) : (
+                <>
+                  {providerLabel} is not configured. Set <code>OPENROUTER_API_KEY</code> and{' '}
+                  <code>OPENROUTER_MODEL</code> on the backend server.
+                </>
+              )}
             </span>
           </div>
         )}
